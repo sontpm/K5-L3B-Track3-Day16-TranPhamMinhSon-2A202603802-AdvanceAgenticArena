@@ -59,7 +59,37 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _exact_line_contains(body: str, text: str) -> bool:
+    return (
+        bool(text)
+        and "\n" not in text
+        and "\r" not in text
+        and any(text in line for line in body.splitlines())
+    )
+
+
+def _norm_line_contains(body: str, text: str) -> bool:
+    norm_text = _norm(text)
+    return len(norm_text) >= _MIN_SUPPORT_CHARS and any(
+        norm_text in _norm(line) for line in body.splitlines()
+    )
+
+
+def _line_contains(body: str, text: str) -> bool:
+    return _exact_line_contains(body, text) or _norm_line_contains(body, text)
 
 
 class CitationChecker(Middleware):
@@ -68,16 +98,57 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims or ctx.corpus is None:
+            return report
+
+        observed = ctx.observed_text
+        observed_docs = [doc for doc in ctx.corpus.docs if doc.body in observed]
+
+        fixed_claims = []
+        reattributed = 0
+        for claim in claims:
+            if not isinstance(claim, dict):
+                fixed_claims.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                fixed_claims.append(claim)
+                continue
+
+            raw_id = claim.get("doc_id")
+            doc_id = raw_id.strip() if isinstance(raw_id, str) else ""
+            doc = ctx.corpus.get(doc_id) if doc_id else None
+
+            if doc is not None and doc.body in observed and _line_contains(doc.body, text):
+                if doc_id != raw_id:
+                    fixed_claims.append({**claim, "doc_id": doc_id})
+                else:
+                    fixed_claims.append(claim)
+                continue
+
+            match = next(
+                (d for d in observed_docs if _exact_line_contains(d.body, text)),
+                None,
+            )
+            if match is None:
+                match = next(
+                    (d for d in observed_docs if _norm_line_contains(d.body, text)),
+                    None,
+                )
+            if match is not None:
+                fixed_claims.append({**claim, "doc_id": match.doc_id})
+                reattributed += 1
+            else:
+                fixed_claims.append(claim)
+
+        report["claims"] = fixed_claims
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in fixed_claims
+                if isinstance(c, dict) and isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        ctx.state["reattributed_claims"] = reattributed
+        return report

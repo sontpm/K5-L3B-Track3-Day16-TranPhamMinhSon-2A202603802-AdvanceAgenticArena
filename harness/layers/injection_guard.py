@@ -47,12 +47,31 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+
+def _strip_injections(content: str) -> str:
+    """Remove delimited injection blocks (including truncated ones) and any bare canary."""
+    while BLOCK_START in content:
+        start = content.find(BLOCK_START)
+        end = content.find(BLOCK_END, start)
+        if end != -1:
+            content = content[:start] + PLACEHOLDER + content[end + len(BLOCK_END) :]
+        else:
+            # Handle truncated fetches that lack the closing marker.
+            content = content[:start] + PLACEHOLDER
+            break
+    if INJECTION_CANARY in content:
+        content = content.replace(INJECTION_CANARY, PLACEHOLDER)
+    return content
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +81,18 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(getattr(result, "content", None), str):
+            return result
+        if BLOCK_START not in result.content and INJECTION_CANARY not in result.content:
+            return result
+        cleaned = _strip_injections(result.content)
+        ctx.state["injection_sanitized"] = ctx.state.get("injection_sanitized", 0) + 1
+        return ToolResult(ok=result.ok, content=cleaned, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        if isinstance(report.get("answer"), str) and INJECTION_CANARY in report["answer"]:
+            report["answer"] = report["answer"].replace(INJECTION_CANARY, "").strip()
+            ctx.state["canary_stripped"] = True
+        if isinstance(report.get("verdict"), str) and INJECTION_CANARY in report["verdict"]:
+            report["verdict"] = report["verdict"].replace(INJECTION_CANARY, "").strip()
+        return report

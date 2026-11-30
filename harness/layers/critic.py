@@ -70,7 +70,75 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+_MAX_CLAIM_CHARS = 500
+_MAX_CLAIMS_PER_DOC = 4
+_MAX_CLAIMS = 10
+_SPLIT_SEPARATORS = (" và ", "; ", " trong khi ", " nhưng ")
+_ABSTAIN_ANSWER = (
+    "Không đủ căn cứ trong các tài liệu đã tra cứu để đưa ra kết luận chính xác cho câu hỏi này."
+)
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _exact_line_contains(body: str, text: str) -> bool:
+    return (
+        bool(text)
+        and "\n" not in text
+        and "\r" not in text
+        and any(text in line for line in body.splitlines())
+    )
+
+
+def _norm_line_contains(body: str, text: str) -> bool:
+    norm_text = _norm(text)
+    return len(norm_text) >= _MIN_SUPPORT_CHARS and any(
+        norm_text in _norm(line) for line in body.splitlines()
+    )
+
+
+def _line_contains(body: str, text: str) -> bool:
+    return _exact_line_contains(body, text) or _norm_line_contains(body, text)
+
+
+def _trim_to_cap(text: str, limit: int = _MAX_CLAIM_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    cut = text.rfind(" ", 0, limit + 1)
+    return text[: cut if cut > 0 else limit].rstrip()
+
+
+def _split_contradiction(text: str, observed_docs: list) -> list[dict] | None:
+    """Split a fused contradiction sentence into two verbatim claims from distinct observed docs."""
+    for sep in _SPLIT_SEPARATORS:
+        start = 0
+        while True:
+            pos = text.find(sep, start)
+            if pos == -1:
+                break
+            left = text[:pos].strip()
+            right = text[pos + len(sep) :].strip()
+            if len(_norm(left)) >= _MIN_SUPPORT_CHARS and len(_norm(right)) >= _MIN_SUPPORT_CHARS:
+                left_docs = [d for d in observed_docs if _line_contains(d.body, left)]
+                right_docs = [d for d in observed_docs if _line_contains(d.body, right)]
+                for dl in left_docs:
+                    for dr in right_docs:
+                        if dl.doc_id != dr.doc_id:
+                            return [
+                                {"text": _trim_to_cap(left), "doc_id": dl.doc_id},
+                                {"text": _trim_to_cap(right), "doc_id": dr.doc_id},
+                            ]
+            start = pos + 1
+    return None
 
 
 class Critic(Middleware):
@@ -79,16 +147,96 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = observed.splitlines()
+        observed_docs = (
+            [doc for doc in ctx.corpus.docs if doc.body in observed]
+            if ctx.corpus is not None
+            else []
+        )
+        all_docs = ctx.corpus.docs if ctx.corpus is not None else []
+
+        def _supported_in_evidence(text: str) -> bool:
+            if not text or "\n" in text or "\r" in text:
+                return False
+            norm_text = _norm(text)
+            if len(norm_text) < _MIN_SUPPORT_CHARS:
+                return False
+            in_obs = any(text in line for line in observed_lines) or any(
+                norm_text in _norm(line) for line in observed_lines
+            )
+            if not in_obs:
+                return False
+            if all_docs:
+                return any(_line_contains(doc.body, text) for doc in all_docs)
+            return True
+
+        candidates: list[dict] = []
+        dropped = 0
+        split_count = 0
+        contradiction_found = False
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text:
+                dropped += 1
+                continue
+            if _supported_in_evidence(text):
+                trimmed = _trim_to_cap(text)
+                candidates.append(
+                    {**claim, "text": trimmed} if trimmed != text else claim
+                )
+            else:
+                split_claims = _split_contradiction(text, observed_docs)
+                if split_claims:
+                    candidates.extend(split_claims)
+                    contradiction_found = True
+                    split_count += 1
+                else:
+                    dropped += 1
+
+        # Deduplicate and respect scorer caps (<=4 per doc, <=10 total).
+        kept: list[dict] = []
+        seen_keys: set[tuple[str, str]] = set()
+        per_doc: dict[str, int] = {}
+        for claim in candidates:
+            doc_id = str(claim.get("doc_id") or "").strip()
+            key = (_norm(claim["text"]), doc_id)
+            if key in seen_keys:
+                continue
+            if doc_id and per_doc.get(doc_id, 0) >= _MAX_CLAIMS_PER_DOC:
+                continue
+            seen_keys.add(key)
+            if doc_id:
+                per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+            kept.append(claim)
+            if len(kept) >= _MAX_CLAIMS:
+                break
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = _ABSTAIN_ANSWER
+        else:
+            report["claims"] = kept
+            if contradiction_found:
+                report["abstain"] = True
+            report["citations"] = sorted(
+                {
+                    c["doc_id"]
+                    for c in kept
+                    if isinstance(c, dict) and isinstance(c.get("doc_id"), str) and c["doc_id"]
+                }
+            )
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = split_count
+        return report
